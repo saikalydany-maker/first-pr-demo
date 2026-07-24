@@ -37,7 +37,7 @@ if not na(pl)
 //  FVG STATE ARRAYS
 //  One entry per active (unresolved) FVG.
 // ─────────────────────────────────────────────────────────────────────
-int MAX_FVG = 8
+MAX_FVG = 8
 
 var float[] fTop    = array.new_float()
 var float[] fBot    = array.new_float()
@@ -136,6 +136,8 @@ atr14 = ta.atr(14)
 nFVG  = array.size(fTop)
 
 for i = 0 to nFVG - 1
+    if i >= nFVG
+        break
     top   = array.get(fTop,    i)
     bot   = array.get(fBot,    i)
     sl    = array.get(fSL,     i)
