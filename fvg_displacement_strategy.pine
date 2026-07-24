@@ -1,0 +1,256 @@
+//@version=5
+indicator("FVG + Displacement Entry", overlay=true,
+     max_boxes_count=50, max_lines_count=300, max_labels_count=100)
+
+// ─────────────────────────────────────────────────────────────────────
+//  INPUTS
+// ─────────────────────────────────────────────────────────────────────
+grp_s = "Strategy"
+grp_d = "Display"
+grp_c = "Colors"
+
+i_swing    = input.int   (10,   "Swing Length (bars)",   minval=3,  maxval=50,  group=grp_s)
+i_rr       = input.float (2.0,  "Risk : Reward",         minval=1.0, step=0.5,  group=grp_s)
+i_showFVG  = input.bool  (true, "Show FVG Zones",                               group=grp_d)
+i_showLbl  = input.bool  (true, "Show Entry Labels",                            group=grp_d)
+i_showLine = input.bool  (true, "Show TP / SL Lines",                          group=grp_d)
+i_bullCol  = input.color (color.new(color.lime, 82), "Bullish FVG",             group=grp_c)
+i_bearCol  = input.color (color.new(color.red,  82), "Bearish FVG",             group=grp_c)
+
+// ─────────────────────────────────────────────────────────────────────
+//  SWING HIGH / LOW TRACKER
+//  Uses pivothigh/pivotlow with i_swing bars on each side.
+//  Note: pivot confirmation is delayed by i_swing bars.
+// ─────────────────────────────────────────────────────────────────────
+var float swingH = na
+var float swingL = na
+
+ph = ta.pivothigh(high, i_swing, i_swing)
+pl = ta.pivotlow (low,  i_swing, i_swing)
+
+if not na(ph)
+    swingH := ph
+if not na(pl)
+    swingL := pl
+
+// ─────────────────────────────────────────────────────────────────────
+//  FVG STATE ARRAYS
+//  One entry per active (unresolved) FVG.
+// ─────────────────────────────────────────────────────────────────────
+int MAX_FVG = 8
+
+var float[] fTop    = array.new_float()
+var float[] fBot    = array.new_float()
+var float[] fSL     = array.new_float()
+var int[]   fDir    = array.new_int()      // 1 = bull, -1 = bear
+var bool[]  fFired  = array.new_bool()
+var box[]   fBox    = array.new_box()
+var int[]   fBarIdx = array.new_int()      // bar_index when FVG was created
+
+// ─────────────────────────────────────────────────────────────────────
+//  DETECT FVG + DISPLACEMENT
+//
+//  3-candle pattern:  bar[2]  →  bar[1] (displacement)  →  bar[0]
+//
+//  Bullish FVG:
+//    • bar[1] is a strong bullish candle that broke above last swing high
+//    • A gap exists between high[2] and low[0]
+//    • FVG zone: bottom = high[2], top = low[0]
+//    • SL placed below low[1] (the displacement candle)
+//
+//  Bearish FVG:
+//    • bar[1] is a strong bearish candle that broke below last swing low
+//    • A gap exists between high[0] and low[2]
+//    • FVG zone: bottom = high[0], top = low[2]
+//    • SL placed above high[1] (the displacement candle)
+// ─────────────────────────────────────────────────────────────────────
+bullTop = low
+bullBot = high[2]
+bullFVG = bullTop > bullBot and close[1] > open[1] and not na(swingH) and high[1] > swingH
+
+bearTop = low[2]
+bearBot = high
+bearFVG = bearTop > bearBot and close[1] < open[1] and not na(swingL) and low[1] < swingL
+
+// Register bullish FVG
+if bullFVG
+    while array.size(fTop) >= MAX_FVG
+        oldB = array.shift(fBox)
+        if not na(oldB)
+            box.delete(oldB)
+        array.shift(fTop)
+        array.shift(fBot)
+        array.shift(fSL)
+        array.shift(fDir)
+        array.shift(fFired)
+        array.shift(fBarIdx)
+    array.push(fTop,    bullTop)
+    array.push(fBot,    bullBot)
+    array.push(fSL,     low[1])
+    array.push(fDir,    1)
+    array.push(fFired,  false)
+    array.push(fBarIdx, bar_index)
+    newB = i_showFVG ? box.new(bar_index[1], bullTop, bar_index + 60, bullBot,
+         bgcolor=i_bullCol, border_color=color.new(color.lime, 30), border_width=1) : na
+    array.push(fBox, newB)
+
+// Register bearish FVG
+if bearFVG
+    while array.size(fTop) >= MAX_FVG
+        oldB = array.shift(fBox)
+        if not na(oldB)
+            box.delete(oldB)
+        array.shift(fTop)
+        array.shift(fBot)
+        array.shift(fSL)
+        array.shift(fDir)
+        array.shift(fFired)
+        array.shift(fBarIdx)
+    array.push(fTop,    bearTop)
+    array.push(fBot,    bearBot)
+    array.push(fSL,     high[1])
+    array.push(fDir,    -1)
+    array.push(fFired,  false)
+    array.push(fBarIdx, bar_index)
+    newB = i_showFVG ? box.new(bar_index[1], bearTop, bar_index + 60, bearBot,
+         bgcolor=i_bearCol, border_color=color.new(color.red, 30), border_width=1) : na
+    array.push(fBox, newB)
+
+// ─────────────────────────────────────────────────────────────────────
+//  SCAN ACTIVE FVGs — RETRACEMENT + REACTION
+//
+//  Bullish FVG:
+//    Wait for price to retrace down into the gap zone.
+//    Entry when a candle closes bullishly (close > open) at or above
+//    the FVG midpoint while its low touched the zone.
+//
+//  Bearish FVG:
+//    Wait for price to retrace up into the gap zone.
+//    Entry when a candle closes bearishly (close < open) at or below
+//    the FVG midpoint while its high touched the zone.
+//
+//  Invalidation (cancellation):
+//    Price closes beyond the stop loss level.
+// ─────────────────────────────────────────────────────────────────────
+atr14 = ta.atr(14)
+nFVG  = array.size(fTop)
+
+for i = 0 to nFVG - 1
+    top   = array.get(fTop,    i)
+    bot   = array.get(fBot,    i)
+    sl    = array.get(fSL,     i)
+    dir   = array.get(fDir,    i)
+    fired = array.get(fFired,  i)
+    fBar  = array.get(fBarIdx, i)
+    b     = array.get(fBox,    i)
+
+    // Keep FVG box extended to current bar
+    if not na(b)
+        box.set_right(b, bar_index + 5)
+
+    // Skip: same bar as creation, or already resolved
+    if not fired and bar_index > fBar
+        inZone = low <= top and high >= bot
+
+        // ── Bullish FVG ──────────────────────────────────────────────
+        if dir == 1
+            mid       = (top + bot) / 2.0
+            reaction  = inZone and close > open and close >= mid
+            cancelled = close < sl
+
+            if reaction
+                ep   = close
+                risk = ep - sl
+                tp   = ep + risk * i_rr
+
+                if i_showLbl
+                    label.new(bar_index, low - atr14 * 0.6,
+                         "LONG  ▲\nEntry: " + str.tostring(ep, format.mintick) +
+                         "\nTP:  "  + str.tostring(tp, format.mintick) +
+                         "\nSL:  "  + str.tostring(sl, format.mintick) +
+                         "\nRR 1:" + str.tostring(i_rr, "#.#"),
+                         xloc=xloc.bar_index, yloc=yloc.price,
+                         style=label.style_label_up, size=size.normal,
+                         color=color.green, textcolor=color.white)
+
+                if i_showLine
+                    line.new(bar_index, ep, bar_index + 30, ep,
+                         style=line.style_dotted, color=color.gray, width=1)
+                    line.new(bar_index, tp, bar_index + 30, tp,
+                         style=line.style_dashed, color=color.green, width=2)
+                    line.new(bar_index, sl, bar_index + 30, sl,
+                         style=line.style_dashed, color=color.red, width=2)
+                    label.new(bar_index + 30, tp, "TP",
+                         style=label.style_label_left, size=size.tiny,
+                         color=color.new(color.green, 60), textcolor=color.green)
+                    label.new(bar_index + 30, sl, "SL",
+                         style=label.style_label_left, size=size.tiny,
+                         color=color.new(color.red, 60), textcolor=color.red)
+
+                array.set(fFired, i, true)
+
+            else if cancelled
+                // Gray out invalidated FVG box
+                if not na(b)
+                    box.set_bgcolor(b,      color.new(color.gray, 93))
+                    box.set_border_color(b, color.new(color.gray, 60))
+                array.set(fFired, i, true)
+
+        // ── Bearish FVG ──────────────────────────────────────────────
+        else if dir == -1
+            mid       = (top + bot) / 2.0
+            reaction  = inZone and close < open and close <= mid
+            cancelled = close > sl
+
+            if reaction
+                ep   = close
+                risk = sl - ep
+                tp   = ep - risk * i_rr
+
+                if i_showLbl
+                    label.new(bar_index, high + atr14 * 0.6,
+                         "SHORT  ▼\nEntry: " + str.tostring(ep, format.mintick) +
+                         "\nTP:  "  + str.tostring(tp, format.mintick) +
+                         "\nSL:  "  + str.tostring(sl, format.mintick) +
+                         "\nRR 1:" + str.tostring(i_rr, "#.#"),
+                         xloc=xloc.bar_index, yloc=yloc.price,
+                         style=label.style_label_down, size=size.normal,
+                         color=color.red, textcolor=color.white)
+
+                if i_showLine
+                    line.new(bar_index, ep, bar_index + 30, ep,
+                         style=line.style_dotted, color=color.gray, width=1)
+                    line.new(bar_index, tp, bar_index + 30, tp,
+                         style=line.style_dashed, color=color.green, width=2)
+                    line.new(bar_index, sl, bar_index + 30, sl,
+                         style=line.style_dashed, color=color.red, width=2)
+                    label.new(bar_index + 30, tp, "TP",
+                         style=label.style_label_left, size=size.tiny,
+                         color=color.new(color.green, 60), textcolor=color.green)
+                    label.new(bar_index + 30, sl, "SL",
+                         style=label.style_label_left, size=size.tiny,
+                         color=color.new(color.red, 60), textcolor=color.red)
+
+                array.set(fFired, i, true)
+
+            else if cancelled
+                if not na(b)
+                    box.set_bgcolor(b,      color.new(color.gray, 93))
+                    box.set_border_color(b, color.new(color.gray, 60))
+                array.set(fFired, i, true)
+
+// ─────────────────────────────────────────────────────────────────────
+//  CLEANUP — remove resolved FVGs from tracking arrays
+//  Iterate backwards so index shifts don't affect unvisited entries.
+// ─────────────────────────────────────────────────────────────────────
+cIdx = array.size(fTop) - 1
+while cIdx >= 0
+    if array.get(fFired, cIdx)
+        array.remove(fTop,    cIdx)
+        array.remove(fBot,    cIdx)
+        array.remove(fSL,     cIdx)
+        array.remove(fDir,    cIdx)
+        array.remove(fFired,  cIdx)
+        array.remove(fBox,    cIdx)
+        array.remove(fBarIdx, cIdx)
+    cIdx := cIdx - 1
